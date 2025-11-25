@@ -240,6 +240,33 @@ defmodule Absinthe.Plug.TransportBatchingTest do
     assert @fragment_query_with_undefined_variable_result == resp_body
   end
 
+
+  test "can disable suggestions on error" do
+    opts = Absinthe.Plug.init(schema: TestSchema, maximum_number_of_suggestions: 0)
+
+    assert %{status: 200, resp_body: resp_body} =
+             :post
+             |> conn("/", @fragment_query_with_undefined_field)
+             |> put_req_header("content-type", "application/json")
+             |> plug_parser()
+             |> absinthe_plug(opts)
+
+    assert [
+             %{"id" => "1", "payload" => %{"data" => %{"item" => %{"name" => "Foo"}}}},
+             %{
+               "id" => "2",
+               "payload" => %{
+                 "errors" => [
+                   %{
+                     "message" => "Cannot query field \"namep\" on type \"Item\".",
+                     "locations" => [%{"line" => 1, "column" => 67}]
+                   }
+                 ]
+               }
+             }
+           ] == resp_body
+  end
+
   test "it can use resolution batching across documents" do
     {:ok, pid} = Counter.start_link(0)
     opts = Absinthe.Plug.init(schema: TestSchema, context: %{counter: pid})

@@ -119,10 +119,12 @@ defmodule Absinthe.Plug do
   """
 
   @behaviour Plug
+
   import Plug.Conn
-  require Logger
 
   alias __MODULE__.Request
+
+  require Logger
 
   @init_options [
     :adapter,
@@ -143,7 +145,11 @@ defmodule Absinthe.Plug do
   ]
   @raw_options [
     :analyze_complexity,
-    :max_complexity
+    :max_complexity,
+    :maximum_number_of_suggestions,
+    :token_limit,
+    :transport_batch_payload_key,
+    :standard_sse
   ]
 
   @type function_name :: atom
@@ -163,6 +169,8 @@ defmodule Absinthe.Plug do
   - `:pubsub` -- (Optional) Pub Sub module for Subscriptions.
   - `:analyze_complexity` -- (Optional) Set whether to calculate the complexity of incoming GraphQL queries.
   - `:max_complexity` -- (Optional) Set the maximum allowed complexity of the GraphQL query. If a document’s calculated complexity exceeds the maximum, resolution will be skipped and an error will be returned in the result detailing the calculated and maximum complexities.
+  - `:maximum_number_of_suggestions` -- (Optional) An integer for the maximum number of suggestions
+  to be used on error messages. 0 can be passed to disable suggestions and avoid schema instrospection.
   - `:transport_batch_payload_key` -- (Optional) Set whether or not to nest Transport Batch request results in a `payload` key. Older clients expected this key to be present, but newer clients have dropped this pattern. (default: `true`)
 
   """
@@ -179,6 +187,7 @@ defmodule Absinthe.Plug do
             | {module, atom},
           analyze_complexity: boolean,
           max_complexity: non_neg_integer | :infinity,
+          maximum_number_of_suggestions: non_neg_integer | nil,
           serializer: module | {module, Keyword.t()},
           content_type: String.t(),
           before_send: {module, atom},
@@ -221,7 +230,7 @@ defmodule Absinthe.Plug do
 
     content_type = Keyword.get(opts, :content_type, "application/json")
 
-    schema_mod = opts |> get_schema
+    schema_mod = get_schema(opts)
 
     raw_options = Keyword.take(opts, @raw_options)
     log_level = Keyword.get(opts, :log_level, :debug)
@@ -287,36 +296,29 @@ defmodule Absinthe.Plug do
   @spec call(Plug.Conn.t(), map) :: Plug.Conn.t() | no_return
   def call(conn, config) do
     config = update_config(conn, config)
-    {conn, result} = conn |> execute(config)
+    {conn, result} = execute(conn, config)
 
     case result do
       {:input_error, msg} ->
-        conn
-        |> encode(400, error_result(msg), config)
+        encode(conn, 400, error_result(msg), config)
 
       {:ok, %{"subscribed" => topic}} ->
-        conn
-        |> subscribe(topic, config)
+        subscribe(conn, topic, config)
 
       {:ok, %{data: _} = result} ->
-        conn
-        |> encode(200, result, config)
+        encode(conn, 200, result, config)
 
       {:ok, %{errors: _} = result} ->
-        conn
-        |> encode(200, result, config)
+        encode(conn, 200, result, config)
 
       {:ok, result} when is_list(result) ->
-        conn
-        |> encode(200, result, config)
+        encode(conn, 200, result, config)
 
       {:error, {:http_method, text}, _} ->
-        conn
-        |> encode(405, error_result(text), config)
+        encode(conn, 405, error_result(text), config)
 
       {:error, error, _} when is_binary(error) ->
-        conn
-        |> encode(500, error_result(error), config)
+        encode(conn, 500, error_result(error), config)
     end
   end
 
@@ -340,7 +342,7 @@ defmodule Absinthe.Plug do
   end
 
   defp update_config(config, :raw_options, %{private: %{absinthe: absinthe}}) do
-    raw_options = Map.take(absinthe, @raw_options) |> Map.to_list()
+    raw_options = absinthe |> Map.take(@raw_options) |> Map.to_list()
     update_in(config.raw_options, &Keyword.merge(&1, raw_options))
   end
 
@@ -403,12 +405,12 @@ defmodule Absinthe.Plug do
   """
   @spec put_options(Plug.Conn.t(), Keyword.t()) :: Plug.Conn.t()
   def put_options(%Plug.Conn{private: %{absinthe: absinthe}} = conn, opts) do
-    opts = Map.merge(absinthe, Enum.into(opts, %{}))
+    opts = Map.merge(absinthe, Map.new(opts))
     Plug.Conn.put_private(conn, :absinthe, opts)
   end
 
   def put_options(conn, opts) do
-    Plug.Conn.put_private(conn, :absinthe, Enum.into(opts, %{}))
+    Plug.Conn.put_private(conn, :absinthe, Map.new(opts))
   end
 
   @doc """
@@ -445,7 +447,7 @@ defmodule Absinthe.Plug do
   @spec execute(Plug.Conn.t(), map) :: {Plug.Conn.t(), any}
   def execute(conn, config) do
     conn_info = %{
-      conn_private: (conn.private[:absinthe] || %{}) |> Map.put(:http_method, conn.method)
+      conn_private: Map.put(conn.private[:absinthe] || %{}, :http_method, conn.method)
     }
 
     with {:ok, conn, request} <- Request.parse(conn, config),
@@ -589,10 +591,7 @@ defmodule Absinthe.Plug do
 
   @doc false
   @spec encode(Plug.Conn.t(), 200 | 400 | 405 | 500, map | list, map) :: Plug.Conn.t() | no_return
-  def encode(conn, status, body, %{
-        serializer: %{module: mod, opts: opts},
-        content_type: content_type
-      }) do
+  def encode(conn, status, body, %{serializer: %{module: mod, opts: opts}, content_type: content_type}) do
     conn
     |> put_resp_content_type(content_type)
     |> send_resp(status, mod.encode!(body, opts))
